@@ -16,6 +16,7 @@ use Closure;
  * @phpstan-import-type Where from QueryState
  * @phpstan-import-type GroupBy from QueryState
  * @phpstan-import-type OrderBy from QueryState
+ * @phpstan-import-type ScopeState from QueryState
  */
 final class QueryCompiler
 {
@@ -74,11 +75,28 @@ final class QueryCompiler
     private ?array $columns_by_key = null;
 
     /**
+     * The columns by key (see $columns_by_key) built so far, by Table: with the columns of the table and the class of
+     * the connection they were built from, so that a compiler of the same Table reuses them while both are the same.
+     * The columns are compared by ===, which tells an unchanged array at once.
+     *
+     * @var \WeakMap<Table, array{0: array<string, Column>, 1: class-string<Connection>, 2: array<string, Column>}>|null
+     */
+    private static ?\WeakMap $columns_by_table = null;
+
+    /**
      * The legacy options aggregated_clauses() read last, and the clauses it read of them.
      *
      * @var array{array<string, mixed>, QueryState}|null
      */
     private ?array $aggregated = null;
+
+    /**
+     * The names that may qualify the soft-delete column in a condition the warning reads: the model's table, and the
+     * from() table and alias the builder statement reads its rows under (see warn_soft_delete_conditions()).
+     *
+     * @var list<string>
+     */
+    private array $warning_qualifiers = [];
 
     /**
      * The statements are rendered for $connection when one is given, else for $table's: a bulk write
@@ -165,9 +183,12 @@ final class QueryCompiler
      * matches, or the parenthesis that closes a group. The newline ends the comment. SQL without them is written as
      * given. A statement terminator (;) would end the statement as surely, and a block comment left open (/*) swallow
      * what follows it on SQLite: the methods refuse both at the call (see refuse_statement_terminator()). The legacy
-     * options never come here: their SQL is sent as given.
+     * options are sent as given, but for one: the WHERE of the options of a model with global scopes, which
+     * wrap_legacy_where() puts in parentheses after the scopes' groups, comes here so that a line comment in it cannot
+     * swallow the closing parenthesis.
      *
-     * @internal Serves QueryCompiler and ConditionCompiler; not a supported API.
+     * @internal Serves QueryCompiler (the builder's raw SQL and wrap_legacy_where()) and ConditionCompiler; not a
+     *   supported API.
      */
     public static function raw_fragment(string $sql): string
     {
@@ -188,6 +209,8 @@ final class QueryCompiler
      */
     public function compile_select(QueryState $state, array $conditions = []): SQLBuilder
     {
+        $this->warn_soft_delete_conditions($state, null);
+
         if (null === $state->legacy) {
             return $this->compile_clauses($state, $conditions);
         }
@@ -196,7 +219,7 @@ final class QueryCompiler
             throw new ActiveRecordException(sprintf('A query on %s holds both legacy options and builder clauses: it compiles the one or the other', $this->table->class->name));
         }
 
-        return $this->compile_legacy($state->legacy);
+        return $this->compile_legacy($state->legacy, $state);
     }
 
     /**
@@ -848,14 +871,22 @@ final class QueryCompiler
      * they come first, ANDed, and the builder's WHERE follows in parentheses: an OR in it never
      * widens them (spec §5.2), as the legacy finders keep their pk apart from the conditions they
      * are given (#149). A WHERE in parentheses already is not wrapped a second time (see enclosed()).
+     * $scopes, the groups of the model's global scopes rendered as one condition ("(s1) AND (s2)",
+     * see scope_conditions()), follows the engine's conditions and precedes the builder's WHERE,
+     * which it puts in parentheses the same way (spec §4.4 step 6).
      *
      * @internal Serves Query; not a supported API.
      * @param list<array{sql: string, values: list<mixed>}> $conditions
+     * @param array{sql: string, values: list<mixed>}|null $scopes
      * @return array{sql: string, values: list<mixed>}|null
      */
-    public function where_clause(QueryState $state, array $conditions = []): ?array
+    public function where_clause(QueryState $state, array $conditions = [], ?array $scopes = null): ?array
     {
         $own = [] === $state->wheres ? null : $this->conditions($state)->compile($state->wheres);
+
+        if (null !== $scopes) {
+            $conditions[] = $scopes;
+        }
 
         if ([] === $conditions) {
             return $own;
@@ -875,6 +906,220 @@ final class QueryCompiler
         }
 
         return ['sql' => implode(' AND ', $sql), 'values' => $values];
+    }
+
+    /**
+     * The optional migration warning (spec §3.7), for a statement of a SoftDeletable model that applies its scopes: when
+     * Config::set_warn_soft_delete_conditions() is on, the first of the user's conditions (the legacy options', or the
+     * builder's wheres, through their groups; never the scopes' own) that names the soft-delete column, else a $set that
+     * does, is logged as a warning through the configured logger, once per statement. It never throws and never changes
+     * the statement. Off, it costs one boolean check.
+     *
+     * Only a statement the soft-delete filter applies to is reported (trashed state default or without, spec §4.2): with
+     * with_trashed() or only_trashed() chosen, or the filter lifted (without_global_scope(s), a force delete), a
+     * condition on the column is what the caller asked for.
+     *
+     * @param array<string, mixed>|string|null $set the SET of an UPDATE the caller wrote, null for any other statement
+     */
+    private function warn_soft_delete_conditions(QueryState $state, array|string|null $set): void
+    {
+        if (null === $state->scopes || !Config::instance()->get_warn_soft_delete_conditions() || !is_a($this->table->class->name, SoftDeletable::class, true)) {
+            return;
+        }
+
+        if ('with' === $state->scopes['trashed'] || 'only' === $state->scopes['trashed']) {
+            return;
+        }
+
+        $logger = Config::instance()->get_logger();
+
+        if (null === $logger) {
+            return;
+        }
+
+        try {
+            $column = ScopeRegistry::soft_delete_column($this->table);
+            $this->warning_qualifiers = null === $state->legacy
+                ? array_values(array_filter([$this->table->table, $state->from_alias, $state->from], is_string(...)))
+                : [$this->table->table];
+            $named = null === $state->legacy ? $this->wheres_naming($state->wheres, $column) : $this->legacy_naming($state->legacy, $column);
+            $what = null === $named ? null : sprintf('the condition %s', $named);
+
+            if (null === $what && null !== $set) {
+                $named = $this->set_naming($set, $column);
+                $what = null === $named ? null : sprintf('the update of %s', $named);
+            }
+        } catch (\Throwable) {
+            return;
+        }
+
+        if (null !== $what) {
+            $logger->warning(sprintf('%s: %s names the soft-delete column %s, which the soft_deletes scope already filters: use only_trashed(), with_trashed() or restore()', $this->table->class->name, $what, $column));
+        }
+    }
+
+    /**
+     * What of the legacy $options' conditions names $column (a string or positional SQL, or the keys of a hash), or null.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function legacy_naming(array $options, string $column): ?string
+    {
+        $conditions = $options['conditions'] ?? null;
+
+        if (is_string($conditions)) {
+            return $this->sql_naming($conditions, $column);
+        }
+
+        if (!is_array($conditions)) {
+            return null;
+        }
+
+        if (!is_hash($conditions)) {
+            return is_string($conditions[0] ?? null) ? $this->sql_naming($conditions[0], $column) : null;
+        }
+
+        foreach (array_keys($conditions) as $key) {
+            if ($this->names_column((string) $key, $column)) {
+                return (string) $key;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * What of the builder's $wheres names $column, through the user's groups, or null.
+     *
+     * @param list<Where> $wheres
+     */
+    private function wheres_naming(array $wheres, string $column): ?string
+    {
+        foreach ($wheres as $where) {
+            $named = match ($where['type']) {
+                'raw' => $this->sql_naming($where['sql'], $column),
+                'column' => $this->names_column($where['first'], $column) ? $where['first'] : ($this->names_column($where['second'], $column) ? $where['second'] : null),
+                'between_columns' => $this->names_column($where['column'], $column) ? $where['column'] : ($this->names_column($where['columns'][0], $column) ? $where['columns'][0] : ($this->names_column($where['columns'][1], $column) ? $where['columns'][1] : null)),
+                'group' => $this->wheres_naming($where['group']->wheres, $column),
+                default => $this->names_column($where['column'], $column) ? $where['column'] : null,
+            };
+
+            if (null !== $named) {
+                return $named;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The name of $column in the $set of an UPDATE (a hash's keys, or SQL), or null.
+     *
+     * @param array<string, mixed>|string $set
+     */
+    private function set_naming(array|string $set, string $column): ?string
+    {
+        if (is_string($set)) {
+            return $this->sql_naming($set, $column);
+        }
+
+        foreach (array_keys($set) as $key) {
+            if ($this->names_column((string) $key, $column)) {
+                return (string) $key;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * $sql when it holds $column as a whole word, quoted or not, bare or qualified by a name of the table the statement
+     * reads the model's rows under (see names_column()), else null: the column of another table (the middle table of a
+     * :through load, a joined table) is not the model's. Without case: unquoted names are folded by every database (to
+     * lower case on Postgres), and a false report only costs a log line.
+     */
+    private function sql_naming(string $sql, string $column): ?string
+    {
+        // an optional qualifier, bare or quoted, a dot, then the column, bare or quoted
+        $pattern = '/(?:([\w$]+|`[^`]*`|"[^"]*"|\[[^\]]*\])\s*\.\s*)?[`"\[]?(?<![\w$])' . preg_quote($column, '/') . '(?![\w$])/i';
+
+        if (false === preg_match_all($pattern, $sql, $matches)) {
+            return null;
+        }
+
+        foreach ($matches[1] as $qualifier) {
+            if ('' === $qualifier) {
+                return $sql;
+            }
+
+            if (str_contains('`"[', $qualifier[0])) {
+                $qualifier = substr($qualifier, 1, -1);
+            }
+
+            foreach ($this->warning_qualifiers as $name) {
+                if (0 === strcasecmp($qualifier, $name)) {
+                    return $sql;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether $name, as a condition or a SET gives it, is $column: bare, or qualified by the table the statement reads the
+     * model's rows under, quoted or not.
+     */
+    private function names_column(string $name, string $column): bool
+    {
+        $parts = $this->name_parts($name);
+
+        if (null === $parts) {
+            return false;
+        }
+
+        $connection = $this->connection();
+        $quote = $connection::$QUOTE_CHARACTER;
+        $last = array_pop($parts);
+
+        if (null === $last || $connection->column_name_key($this->table->real_column_name(trim($last[0], $quote))) !== $connection->column_name_key($column)) {
+            return false;
+        }
+
+        if ([] === $parts) {
+            return true;
+        }
+
+        $qualifier = $connection->column_name_key(trim($parts[count($parts) - 1][0], $quote));
+
+        foreach ($this->warning_qualifiers as $name) {
+            if ($qualifier === $connection->column_name_key($name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The conditions the model's global scopes add to the builder's statement of $state (see
+     * ScopeRegistry::global_wheres()), one parenthesized group per scope ANDed, rendered by $rendering, else by the
+     * compiler of the state's conditions: either names their columns as the statement reads the model's rows (spec
+     * §3.6). Null when the state applies no scope (a where() group, a global scope's own query) or no scope adds a
+     * condition.
+     *
+     * @return array{sql: string, values: list<mixed>}|null
+     * @throws ActiveRecordException|ConfigException as ScopeRegistry::global_wheres() does
+     */
+    private function scope_conditions(QueryState $state, ?ConditionCompiler $rendering = null): ?array
+    {
+        if (null === $state->scopes) {
+            return null;
+        }
+
+        $groups = ScopeRegistry::global_wheres($this->table->class->name, $this->table, $state->scopes);
+
+        return [] === $groups ? null : ($rendering ?? $this->conditions($state))->compile($groups);
     }
 
     /**
@@ -918,17 +1163,47 @@ final class QueryCompiler
             return null;
         }
 
+        return $this->column_named($parts[0][1] ? $name : $this->named_column($name));
+    }
+
+    /**
+     * The column of the model's table that $column names, as model_column() finds it: $column is a pre-quoted name, or
+     * the column an unqualified, unquoted name stands for (see named_column()).
+     */
+    private function column_named(string $column): ?Column
+    {
         $connection = $this->connection();
+        $this->columns_by_key ??= $this->columns_by_key($connection);
 
-        if (null === $this->columns_by_key) {
-            $this->columns_by_key = [];
+        return $this->columns_by_key[$connection->column_reference_key($column)] ?? null;
+    }
 
-            foreach ($this->table->columns as $column_name => $column) {
-                $this->columns_by_key[$connection->column_name_key((string) $column_name)] ??= $column;
-            }
+    /**
+     * The columns of the model's table by the keys $connection gives their names (see Connection::column_name_key()):
+     * the first column of a key wins. Built once per Table and connection class, and again when the table's columns
+     * are not those it was built from.
+     *
+     * @return array<string, Column>
+     */
+    private function columns_by_key(Connection $connection): array
+    {
+        $columns = $this->table->columns;
+        self::$columns_by_table ??= new \WeakMap();
+        $built = self::$columns_by_table[$this->table] ?? null;
+
+        if (null !== $built && $built[0] === $columns && $built[1] === $connection::class) {
+            return $built[2];
         }
 
-        return $this->columns_by_key[$connection->column_reference_key($parts[0][1] ? $name : $this->named_column($name))] ?? null;
+        $by_key = [];
+
+        foreach ($columns as $column_name => $column) {
+            $by_key[$connection->column_name_key((string) $column_name)] ??= $column;
+        }
+
+        self::$columns_by_table[$this->table] = [$columns, $connection::class, $by_key];
+
+        return $by_key;
     }
 
     /**
@@ -937,35 +1212,41 @@ final class QueryCompiler
      * else. The WHERE, ORDER BY and LIMIT are the state's: those of its legacy options, or of the builder (see
      * apply_write_clauses()).
      *
+     * $method is the write the caller runs, which the refusals name: update(), or delete() for the UPDATE of a bulk
+     * soft delete (spec §5.1).
+     *
      * @param array<string, mixed>|string $set
      * @throws ActiveRecordException for a state that holds a clause an UPDATE cannot use (see refuse_unwritable_clauses()),
      *   or legacy options and builder clauses both, where calls that all added no condition (see refuse_empty_where()),
      *   or a WHERE or an ORDER BY that compiles to nothing
      */
-    public function compile_update(QueryState $state, array|string $set): SQLBuilder
+    public function compile_update(QueryState $state, array|string $set, string $method = 'update'): SQLBuilder
     {
-        $this->refuse_unwritable_clauses($state, 'update', self::UPDATE_DELETE_FIELDS);
-        $this->refuse_empty_where($state, 'update');
+        $this->refuse_unwritable_clauses($state, $method, self::UPDATE_DELETE_FIELDS);
+        $this->refuse_empty_where($state, $method);
         $sql = new SQLBuilder($this->connection(), $this->table->get_fully_qualified_table_name());
         $sql->update($set);
-        $this->apply_write_clauses($sql, $state, 'update');
+        $this->warn_soft_delete_conditions($state, 'delete' === $method ? null : $set);
+        $this->apply_write_clauses($sql, $state, $method);
 
         return $sql;
     }
 
     /**
      * The DELETE of a state, for delete() and the legacy writes, whose WHERE, ORDER BY and LIMIT are the state's (see
-     * apply_write_clauses()). A state without conditions deletes every row.
+     * apply_write_clauses()). A state without conditions deletes every row. $method is the write the caller runs, which
+     * the refusals name: delete(), or force_delete() / force_delete_all() for the real DELETE of a soft-delete model.
      *
      * @throws ActiveRecordException as compile_update() does
      */
-    public function compile_delete(QueryState $state): SQLBuilder
+    public function compile_delete(QueryState $state, string $method = 'delete'): SQLBuilder
     {
-        $this->refuse_unwritable_clauses($state, 'delete', self::UPDATE_DELETE_FIELDS);
-        $this->refuse_empty_where($state, 'delete');
+        $this->refuse_unwritable_clauses($state, $method, self::UPDATE_DELETE_FIELDS);
+        $this->refuse_empty_where($state, $method);
         $sql = new SQLBuilder($this->connection(), $this->table->get_fully_qualified_table_name());
         $sql->delete();
-        $this->apply_write_clauses($sql, $state, 'delete');
+        $this->warn_soft_delete_conditions($state, null);
+        $this->apply_write_clauses($sql, $state, $method);
 
         return $sql;
     }
@@ -1062,9 +1343,12 @@ final class QueryCompiler
      * other key, a joined table's, stays as written. A hash's names are read through the
      * model's aliases (#144), unless the options give the names to map as 'mapped_names'.
      *
+     * The WHERE is that of the options, after the groups of the model's global scopes when $state applies them (see
+     * wrap_legacy_where()).
+     *
      * @param array<string, mixed> $options
      */
-    private function compile_legacy(array $options): SQLBuilder
+    private function compile_legacy(array $options, QueryState $state): SQLBuilder
     {
         $table = array_key_exists('from', $options) ? $options['from'] : $this->table->get_fully_qualified_table_name();
         $sql = new SQLBuilder($this->connection(), $table);
@@ -1090,6 +1374,10 @@ final class QueryCompiler
         }
 
         $this->apply_conditions($sql, $options);
+
+        if (null !== $state->scopes) {
+            $this->wrap_legacy_where($sql, $options, $state->scopes);
+        }
 
         if (array_key_exists('order', $options)) {
             $sql->order($options['order']);
@@ -1150,9 +1438,9 @@ final class QueryCompiler
         $sql->select(($state->distinct ? 'DISTINCT ' : '') . $columns);
         $sql->select_values($values);
 
-        // each condition of the engine is one condition, rendered as those of the WHERE are
+        // each condition of the engine is one condition, rendered as those of the WHERE are, and so are the scopes'
         $rendering = $this->conditions($state);
-        $where = $this->where_clause($state, array_map(fn(array $condition): array => $rendering->compile([$condition]), $conditions));
+        $where = $this->where_clause($state, array_map(fn(array $condition): array => $rendering->compile([$condition]), $conditions), $this->scope_conditions($state, $rendering));
 
         if (null !== $where) {
             $sql->where_condition($where['sql'], $where['values']);
@@ -1344,7 +1632,9 @@ final class QueryCompiler
      * state are read once: they are scalars, arrays and null, which no state shares by reference.
      *
      * A state that holds no clause of the builder, the state of every legacy entry, is told first, field by field
-     * (see holds_no_builder_clause()): get_object_vars() cost each statement half a microsecond (#185).
+     * (see holds_no_clause_but_wheres()): get_object_vars() cost each statement half a microsecond (#185). So is a
+     * state that holds where clauses only when $except lists the three fields of the where clauses, as the query of a
+     * global scope is checked for every statement it applies to.
      *
      * @internal Serves QueryCompiler and Query (the clauses a closure group holds); not a supported API.
      * @param list<string> $except
@@ -1352,7 +1642,10 @@ final class QueryCompiler
      */
     public static function held_fields(QueryState $state, array $except): array
     {
-        if (self::holds_no_builder_clause($state)) {
+        $no_where = [] === $state->wheres && !$state->empty_where && !$state->skipped_when;
+
+        if (self::holds_no_clause_but_wheres($state)
+            && ($no_where || (in_array('wheres', $except, true) && in_array('empty_where', $except, true) && in_array('skipped_when', $except, true)))) {
             $legacy = null !== $state->legacy && [] !== $state->legacy && !in_array('legacy', $except, true);
 
             return $legacy ? ['legacy'] : [];
@@ -1363,7 +1656,7 @@ final class QueryCompiler
         $held = [];
 
         foreach (get_object_vars($state) as $field => $value) {
-            if ($value !== $new[$field] && !in_array($field, $except, true) && !('legacy' === $field && [] === $value)) {
+            if ($value !== $new[$field] && !in_array($field, QueryState::META_FIELDS, true) && !in_array($field, $except, true) && !('legacy' === $field && [] === $value)) {
                 $held[] = $field;
             }
         }
@@ -1372,16 +1665,35 @@ final class QueryCompiler
     }
 
     /**
-     * Whether every field of a state but the legacy options is as in a new state. It names each field: a field added to
-     * QueryState must be added here too, which QueryEngineTest checks for every field of the class.
+     * The clauses $state holds, other than the fields of $except (see held_fields()), by the names the refusals give
+     * them, listed with "and": "order_by and limit"; null when it holds none.
+     *
+     * @internal Serves ScopeRegistry (the clauses a global scope adds); not a supported API.
+     * @param list<string> $except
      */
-    private static function holds_no_builder_clause(QueryState $state): bool
+    public static function held_clauses(QueryState $state, array $except): ?string
+    {
+        $held = [];
+
+        foreach (self::held_fields($state, $except) as $field) {
+            $held[self::CLAUSE_NAMES[$field] ?? $field] = true;
+        }
+
+        return [] === $held ? null : self::listing(array_keys($held), 'and');
+    }
+
+    /**
+     * Whether every field of a state but the legacy options and the three of the where clauses (wheres, empty_where,
+     * skipped_when, which held_fields() reads apart) is as in a new state. It names each field: a field added to
+     * QueryState must be added here too, which QueryEngineTest checks for every field of the class. The meta fields
+     * (QueryState::META_FIELDS) are not clauses: they are left out, and held_fields() ignores them too.
+     */
+    private static function holds_no_clause_but_wheres(QueryState $state): bool
     {
         return [] === $state->selects && !$state->distinct && null === $state->from && null === $state->from_alias
-            && null === $state->from_raw && [] === $state->from_bindings && [] === $state->joins && [] === $state->wheres
-            && !$state->empty_where && !$state->skipped_when && [] === $state->groups && [] === $state->havings
-            && [] === $state->orders && null === $state->limit && null === $state->offset && [] === $state->includes
-            && !$state->readonly;
+            && null === $state->from_raw && [] === $state->from_bindings && [] === $state->joins && [] === $state->groups
+            && [] === $state->havings && [] === $state->orders && null === $state->limit && null === $state->offset
+            && [] === $state->includes && !$state->readonly;
     }
 
     /**
@@ -1504,6 +1816,55 @@ final class QueryCompiler
     }
 
     /**
+     * Puts the groups of the model's global scopes before the WHERE that the legacy $options gave $sql (see
+     * apply_conditions()), by the scope state $scopes of a query that applies them (spec §4.4 step 6; the callers skip
+     * a state that applies none: a legacy write of Table, options_to_sql()): "(scope1) AND (scope2) AND (<user
+     * WHERE>)", with the values in that order. The user's WHERE is taken back from $sql as SQLBuilder rendered it, its
+     * values already expanded, and is written again as it is, followed by a newline when it holds -- or # (see
+     * raw_fragment()), so that a line comment in it cannot swallow the parenthesis that closes it. A user's WHERE
+     * SQLBuilder writes no WHERE for (empty, or falsy as '0') leaves the scopes alone. Nothing changes when no scope adds
+     * a condition.
+     *
+     * The columns of the scopes are named as column() names the builder's (spec §3.6): with a 'joins' option and no
+     * 'from', qualified with the model's table; otherwise, a 'from' replacing the table by one whose columns are not
+     * known here, as written.
+     *
+     * @param array<string, mixed> $options
+     * @param ScopeState $scopes
+     * @throws ActiveRecordException|ConfigException as ScopeRegistry::global_wheres() does
+     */
+    private function wrap_legacy_where(SQLBuilder $sql, array $options, array $scopes): void
+    {
+        $groups = ScopeRegistry::global_wheres($this->table->class->name, $this->table, $scopes);
+
+        if ([] === $groups) {
+            return;
+        }
+
+        // the context only tells column_reference() whether the statement has joins: with none from() or from_raw(),
+        // the model's rows are named by its table (see rows_name()). It is never compiled
+        $context = new QueryState();
+
+        // an empty 'joins' ('' or []) counts too, as compile_legacy() counts it for the hash keys and the select: the
+        // columns are then qualified with the model's table, which names them as well without a join
+        if (array_key_exists('joins', $options) && !array_key_exists('from', $options)) {
+            $context->joins = ["the legacy 'joins' option"];
+        }
+
+        $rendered = $this->conditions($context)->compile($groups);
+        $own = $sql->get_where();
+
+        // as SQLBuilder, which renders no WHERE for a falsy one ('0' included)
+        if (!$own) {
+            $sql->where_condition($rendered['sql'], $rendered['values']);
+
+            return;
+        }
+
+        $sql->where_condition($rendered['sql'] . ' AND (' . self::raw_fragment($own) . ')', [...$rendered['values'], ...$sql->get_where_values()]);
+    }
+
+    /**
      * The clauses of an UPDATE or a DELETE, of the write $method: of a legacy write, its conditions, read as a SELECT
      * reads them (see apply_conditions()), its limit and its order, the only options a write reads; of the builder,
      * its WHERE, its ORDER BY (and their values) and its LIMIT, rendered as those of a SELECT are, by the same rules
@@ -1528,6 +1889,10 @@ final class QueryCompiler
             $options = $state->legacy;
             $this->apply_conditions($sql, $options);
 
+            if (null !== $state->scopes) {
+                $this->wrap_legacy_where($sql, $options, $state->scopes);
+            }
+
             if (isset($options['limit'])) {
                 $sql->limit($options['limit']);
             }
@@ -1536,7 +1901,7 @@ final class QueryCompiler
                 $sql->order($options['order']);
             }
         } else {
-            $where = $this->where_clause($state);
+            $where = $this->where_clause($state, [], $this->scope_conditions($state));
 
             if (null !== $where) {
                 $this->refuse_lost_clause('WHERE', $where['sql'], $method);
@@ -1715,7 +2080,8 @@ final class QueryCompiler
         // that differs from it by case only (Table::real_column_name()). Else by the name, the text of a
         // pre-quoted identifier, in which a doubled quote character is one
         $q = $connection::$QUOTE_CHARACTER;
-        $data = $this->model_column($name)->name ?? ($quoted ? str_replace($q . $q, $q, substr($name, 1, -1)) : $column);
+        // model_column($name), whose name parts and column are those read above
+        $data = $this->column_named($column)->name ?? ($quoted ? str_replace($q . $q, $q, substr($name, 1, -1)) : $column);
 
         if ([] === $state->joins || null !== $state->from_raw || !$this->names_model_column($column)) {
             return ['sql' => $sql, 'column' => $data];

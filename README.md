@@ -953,6 +953,320 @@ class Post extends Model
 }
 ```
 
+### Global scopes ###
+
+A global scope is a condition added to **every** query of a model. It is a `protected static` method marked
+`#[GlobalScope]`, the twin of the local `#[Scope]` above. A model that declares none (its own, inherited or from a
+trait) is unchanged.
+
+```php
+use ActiveRecord\GlobalScope;
+use ActiveRecord\Model;
+use ActiveRecord\Query;
+
+class Booking extends Model
+{
+    #[GlobalScope]
+    protected static function real(Query $q): ?Query
+    {
+        return $q->where('dummy', 0);
+    }
+}
+
+Booking::all();                                        // WHERE (`dummy` = ?)
+Booking::where('room_id', 3)->get();                   // WHERE (`dummy` = ?) AND (`room_id` = ?)
+Booking::new_query()->without_global_scope('real')->get();   // every row
+```
+
+- **Declaring.** The method is `protected static`, takes the query as its only required parameter and returns `null`
+  or that query. Its name is the scope's name and follows the name rules of local scopes (not a public `Query` method,
+  not a dynamic-finder prefix, not `update` / `delete`). Calling it from outside (`Booking::real()`) is an undefined
+  method, not a local scope. The method receives a fresh, empty query of the model, not the caller's, and runs on every
+  compile (each `get`, `to_sql()`, chunk page, cursor).
+- **WHERE only.** A global scope may add `where*` conditions, where groups, `when()` / `unless()` and local scopes that
+  only add wheres. Any other clause (`order_by`, `join`, `limit`, `select`, ...) throws when the query is compiled. A
+  scope that adds no condition adds no group; the conditions it adds are ANDed in one group, as for local scopes.
+- **Inheritance.** Scopes are inherited. A subclass that redeclares a scope method **must repeat `#[GlobalScope]`**: PHP
+  does not inherit attributes, and the redeclaration without it throws a `ConfigException` (a scope cannot vanish by
+  accident). A trait can carry a scope for unrelated models. Inside an inherited scope, or one a trait brings,
+  `static::` is the model being queried, as in a local scope: `static::class`, `static::$x` and `static::method()` read
+  the subclass, not the class or the trait that declares the scope.
+- **Order.** The root ancestor's scopes come first, then each subclass down to the concrete class; within a class, its
+  own methods in declaration order, then its traits' in `use` order. A redeclared method keeps its parent's position.
+  The groups are ANDed, so the order changes only the SQL text and the order of the bind values.
+- **Errors.** A badly declared scope (a collision, a method that is not `protected static`, a redeclaration without the
+  attribute) throws a `ConfigException` at the model's first query. A scope that returns anything but `null` or its
+  query, that adds a clause other than a where, or that applies itself again through a query of its own model throws an
+  `ActiveRecordException`. That last check is kept per fiber: a coroutine system that switches without fibers (Swoole's
+  hooks, for one) while a scope's body runs a query can see this error, wrongly, in another coroutine that applies the
+  same scope.
+
+#### Removing scopes ####
+
+```php
+Booking::new_query()->without_global_scope('real')->get();          // one scope
+Booking::where('room_id', 3)->without_global_scopes(['real'])->get();   // a list
+Booking::new_query()->without_global_scopes()->get();               // all of them
+```
+
+`without_global_scope($name)` and `without_global_scopes(?array $names = null)` are on `Query` (and forwarded from the
+model, as `Booking::without_global_scopes()`). An unknown name throws an `ActiveRecordException`, so a typo never lets
+a scope stay on silently. They throw too on a query that is not a query of the model: inside a `where(fn ...)` group
+or a global scope's own query.
+
+#### Relationships: `'unscoped'` ####
+
+```php
+static $belongs_to = [['customer', 'unscoped' => true]];                  // no global scope of Customer
+static $has_many = [['bookings', 'unscoped' => ['real']]];                // only the named scopes removed
+```
+
+`'unscoped'` (`true`, or a list of scope names) on `belongs_to`, `has_many` and `has_one` removes those global scopes
+of the relationship's **target** class from its loads, lazy and eager. It is the only opt-out of a relationship load,
+and it is per relationship, not per load. Names are checked against the target by the relationship's first load that
+runs a query, so a typo throws then, not when the model is declared (a load that runs none, as for a `null` foreign key,
+does not check them). An empty list removes nothing: the load is the one without the option. A load with `'unscoped'`
+does not call the target's `find` / `first` overrides (see [Overrides that are skipped](#overrides-that-are-skipped)).
+`has_and_belongs_to_many` does not take the option. On a `:through` relationship it concerns the target only.
+
+#### Where scopes apply, and where they do not ####
+
+Scoped:
+
+- every builder read: `get`, `first`, `sole`, `find*`, `value`, `pluck`, `count`, aggregates, `exists` / `doesnt_exist`, `chunk`,
+  `chunk_by_id`, `lazy*`, `cursor`, and `to_sql()` / `to_raw_sql()` / `get_bindings()`, which show the scopes;
+- the builder's `update()` and `delete()`;
+- the legacy finders: `find` (all forms), `first`, `last`, `all`, `find_by_*`, `find_all_by_*`, `count_by_*`, `count`,
+  `exists`, `update_all`, `delete_all`, and the public `Table::find()` / `Table::exists()`;
+- lazy and eager relationship loads (the target's scopes).
+
+In an aggregate or count subquery the scope appears once, in the inner query.
+
+Not scoped, by construction:
+
+- hand-written SQL: `find_by_sql`, `Model::query`, `Connection::query*`;
+- `Table::options_to_sql()`, and the public `Table::update()` / `Table::delete()` (the by-primary-key writes behind
+  `save()` and `delete()` on an instance);
+- `insert` and `upsert` (they have no WHERE);
+- `join('table', ...)`, raw join strings and **joins by relationship name**: the joined table's scopes are not applied;
+- the where groups of a query and a global scope's own query (their conditions join an outer query that already carries
+  the scopes);
+- the global scopes of the middle model of a `:through` relationship.
+
+`find_or_create_by_*` finds as `find_by_*` does, so it does not see a row that a scope hides.
+
+#### Qualified columns, and raw SQL in a scope ####
+
+A scope's model columns follow the builder's rule: when the statement has joins they are written with the name the
+model's rows are read under (the `from()` alias, else the table); otherwise as written. A legacy `'joins'` option counts
+as joins. With a legacy `'from'` option, or `from_raw()`, **nothing is qualified**; neither is the SQL of a `where_raw`
+in a scope, which is never rewritten.
+
+The limit: where the columns stay unqualified (`'from'` or `from_raw()` together with joins, a join written inside the
+`'from'` text, or `where_raw`) and a joined table has a column of the same name, the statement fails as ambiguous. Nothing
+is checked ahead of time, because most such statements are not ambiguous. **Qualify the columns of a scope's raw SQL**
+with the name the rows are read under (the table, or the alias of a query that reads them with `from()` under one):
+
+```php
+#[GlobalScope]
+protected static function visible(Query $q): ?Query
+{
+    return $q->where_raw('bookings.status <> ?', ['draft']);   // not 'status <> ?'
+}
+```
+
+#### A global scope is not a security boundary ####
+
+Raw SQL, `Table::options_to_sql()`, `Table::update()` / `Table::delete()`, joins, `insert` / `upsert`, the removal
+methods, the scopes of a `:through` middle model and uniqueness checks all bypass a scope. Do not rely on a scope alone
+for tenant isolation.
+
+#### Uniqueness and tenants ####
+
+`validates_uniqueness_of` runs its check on every opted-in model (one that declares a global scope, its own, inherited
+or from a trait) with **every global scope removed**: a row hidden by
+any scope counts as a duplicate, as a plain unique index counts it. A scope that partitions rows, a tenant, is removed
+too, so a per-tenant rule must list the tenant column:
+
+```php
+static $validates_uniqueness_of = [[['code', 'tenant_id']]];
+```
+
+Without `tenant_id` the validation reports a false duplicate, and its "has already been taken" tells that the value
+exists in another tenant. Models that are not opted in are unchanged.
+
+#### Overrides that are skipped ####
+
+`reload()` and the uniqueness check on an opted-in model (one that declares a global scope, its own, inherited or from
+a trait), and the loads of a relationship with `'unscoped'` whatever its target, read through the table, not through
+your `find`, `first` or `exists` overrides: a condition an override adds is not applied there. These calls exist to see
+rows that scopes hide, and an override that filters by hand would hide them again.
+
+#### Differences from Eloquent ####
+
+- **An unknown scope name throws** (`without_global_scope('typo')`); Eloquent ignores it.
+- **Global scopes are WHERE-only**, named static methods (not classes or closures), and receive a fresh query, not the
+  caller's (Eloquent's `apply($builder)`).
+- **A scope cannot apply itself again** inside its own body: it throws.
+- **Opting out of a relationship is per relationship** (`'unscoped'`), not per load.
+
+### Soft delete ###
+
+A soft-deleted ("trashed") row is not removed: its soft-delete column is set to the time it was trashed, and every
+query of the model hides it. Soft delete is a global scope (see above) plus the write paths that set and clear the column.
+A model that does not opt in is unchanged.
+
+```php
+use ActiveRecord\Model;
+use ActiveRecord\SoftDeletable;
+use ActiveRecord\SoftDeletes;
+
+class Order extends Model implements SoftDeletable
+{
+    use SoftDeletes;
+
+    // optional: another column (the default is 'deleted_at')
+    public static function soft_delete_column(): string
+    {
+        return 'removed_at';
+    }
+}
+
+Order::all();                          // WHERE (`removed_at` IS NULL)
+Order::with_trashed()->get();          // trashed and live rows
+Order::only_trashed()->get();          // WHERE (`removed_at` IS NOT NULL)
+Order::without_global_scope(SoftDeletable::SCOPE)->get();   // as with_trashed()
+```
+
+- **Opt-in, per model.** `implements SoftDeletable` **and** `use SoftDeletes` are both required: either alone throws a
+  `ConfigException` at the model's first query or `delete()`, before any SQL. A parent's interface or trait counts, so a hierarchy can opt in one
+  subclass at a time. `soft_delete_column(): string` returns `'deleted_at'` unless you override it. The column must be a
+  `DATE` or `DATETIME` column of the table (a `TIMESTAMP` column counts as `DATETIME`); `NULL` is a live row.
+- **Reading.** The default filter is `<column> IS NULL`, on every read the global scopes cover (see
+  [Where scopes apply, and where they do not](#where-scopes-apply-and-where-they-do-not)). `with_trashed()` reads trashed
+  and live rows, `only_trashed()` **replaces** the filter with `<column> IS NOT NULL` (it never ANDs both) and
+  `without_trashed()` brings the default filter back. The last call wins, `without_global_scope(SoftDeletable::SCOPE)`
+  included. They are on `Query` and forwarded from the model (`Order::only_trashed()`).
+
+#### Writing ####
+
+```php
+$order = Order::find(7);
+$order->delete();                    // UPDATE: removed_at = now, updated_at = now; the row stays
+$order->trashed();                   // true
+$order->restore();                   // UPDATE: removed_at = NULL
+$order->force_delete();              // a real DELETE
+
+Order::where('status', 'void')->delete();             // one UPDATE of the column
+Order::delete_all(['conditions' => ['status' => 'void']]);   // the same
+Order::only_trashed()->where('removed_at', '<', $cutoff)->force_delete();   // one real DELETE
+Order::force_delete_all(['conditions' => ['status' => 'void']]);             // a real DELETE, legacy options
+```
+
+- **Bulk.** On a soft-delete model the builder's `delete()` and the static `delete_all()` become
+  `UPDATE ... SET <column> = ?, updated_at = ?` with the WHERE, order and limit the delete would have had; one "now"
+  stamps both columns, and `updated_at` is written only when the table has it. They return the number of rows the
+  statement reports, and with `with_trashed()` they re-stamp trashed rows too. `force_delete()` on the **builder** and
+  the static `force_delete_all()` run a real `DELETE`: the first matches trashed and live rows alike unless you narrow
+  it, the second always does. They lift only the soft-delete default filter and keep every other global scope, unless
+  you removed it; an explicit `only_trashed()` or `without_trashed()` still narrows the builder's.
+- **No static `force_delete()`.** A whole-table delete is never one call away: on a soft-delete model
+  `Order::force_delete()` is PHP's own `Error` ("Non-static method Order::force_delete() cannot be called statically"),
+  because the trait's instance method exists; on any other model the library refuses it as it refuses `Order::delete()`.
+  Inside an instance method of a soft-delete model, `static::force_delete()` is an ordinary call on `$this` (PHP's rule):
+  the hard delete of that record.
+- **Instance `delete()`.** It keeps its checks (readonly, already destroyed, no primary key) and runs
+  `before_destroy` / `after_destroy`, with the UPDATE in between. The object is **not** marked destroyed: it can still be
+  written, and `trashed()` tells it is soft-deleted. On a record that is already trashed it stamps the column again; it
+  never turns into a hard delete. Your other pending changes are untouched and the new values are written to the object
+  as clean attributes. A `delete()` override that calls `parent::delete()` stays soft.
+- **`restore()`** is a direct `UPDATE` of the column to `NULL` and `updated_at`, **not** `save()`: no validations run and
+  the object's other dirty attributes are not written (a deviation from Eloquent, see below). It runs on a record that is
+  not trashed too. `before_restore` / `after_restore` are callbacks like the others; `before_restore` returning `false`
+  cancels the restore, which then returns `false`.
+- **`force_delete()`** on an instance is the hard delete, with the same callbacks. `is_force_deleting()` is `true` while
+  it runs. **`after_destroy` callbacks run on a soft delete too**, so an irreversible side effect there (removing a file,
+  calling an API) must check it:
+
+```php
+static $after_destroy = ['clean_up'];
+
+public function clean_up(): void
+{
+    if ($this->is_force_deleting()) {
+        Storage::remove($this->attachment_path);   // only when the row is really gone
+    }
+}
+```
+
+- **`updated_at`.** The instance `delete()` and `restore()` set `updated_at` themselves, to the same time as the column,
+  when the table has it and `without_timestamps()` is not running for the class, as the bulk writes do: they do **not**
+  call `set_timestamps()`, so an override of it does not run for them.
+- **`trashed()`** is `true` when the column holds a value. On a record read without the column it throws.
+- **`:through` relationships** always filter the middle model's soft delete, whatever `'unscoped'` says: `'unscoped'`
+  concerns the target only. To see trashed middle rows, declare the middle `has_many` with
+  `'unscoped' => [SoftDeletable::SCOPE]` and read it directly.
+
+```php
+static $has_many = [
+    ['taggings', 'unscoped' => [SoftDeletable::SCOPE]],   // trashed taggings load too
+    ['tags', 'through' => 'taggings'],                    // still skips the trashed taggings
+];
+```
+
+#### Uniqueness and schemas ####
+
+`validates_uniqueness_of` counts trashed rows, as a plain unique index does (see
+[Uniqueness and tenants](#uniqueness-and-tenants)). So the schema matters:
+
+- a plain `UNIQUE (code)`: the validation matches the index; a trashed value cannot be reused;
+- MySQL `UNIQUE (code, deleted_at)`: it does **not** protect live rows, because `NULL`s are distinct in a unique index (two
+  live rows with the same `code` are accepted), so it is no soft-delete-aware key;
+- a Postgres partial `UNIQUE (code) WHERE deleted_at IS NULL`, or an equivalent on a MySQL generated column: a trashed
+  value can be reused, but the validation still refuses it (it has no option to ignore trashed rows).
+
+`find_or_create_by_*` finds as `find_by_*` does, so it **does not see a trashed match**: the create then hits the unique
+index, or adds a live duplicate where there is none (Eloquent's `firstOrCreate` does the same). An `upsert` that hits
+the unique key of a trashed row updates it and leaves it trashed.
+
+#### Indexing ####
+
+Every query of the model carries `<column> IS NULL`. On a large table, index the column, or make it part of the indexes
+your queries use (for example `(customer_id, deleted_at)`). That is up to you; the library does not touch your schema.
+
+#### Migrating a model: the optional warning ####
+
+A hand-written condition on the soft-delete column (`'conditions' => 'deleted_at IS NULL'`, `where_null('deleted_at')`)
+is now ANDed with the default filter, so `deleted_at IS NOT NULL` returns nothing. To find them while you migrate, turn
+the warning on and set a PSR-3 logger (without one nothing is reported):
+
+```php
+ActiveRecord\Config::initialize(function (ActiveRecord\Config $cfg) {
+    $cfg->set_logger($psr_logger);
+    $cfg->set_warn_soft_delete_conditions();   // off by default
+});
+```
+
+A query or bulk write on a soft-delete model whose conditions name the column logs one warning, naming the model, the
+condition and the ways out (`only_trashed()`, `with_trashed()`, `restore()`). It reports legacy string, positional and
+hash conditions and the builder's `where*` methods and `where_raw`, and a write of the column (an `update_all` `set`, a
+builder `update()`). A redundant `deleted_at IS NULL` is reported too: it is harmless, but left over from the hand-written
+filter. Only a statement the default filter applies to is reported: after `with_trashed()`, `only_trashed()` or
+`without_global_scope(s)`, and in `force_delete()` / `force_delete_all()`, a condition on the column is what you asked
+for. A column qualified by another table (a joined table, the middle table of a `:through` load) is not the model's and
+is not reported. The warning never throws and never changes the query.
+
+#### Differences from Eloquent ####
+
+- **`force_delete()` and `force_delete_all()` keep every other global scope**: they lift only the soft delete's default
+  filter.
+- **`restore()` is a direct UPDATE, not `save()`**: no validations, no other dirty attributes written.
+- **`trashed()` throws** on a record read without the column.
+- **The soft-delete column is qualified only when the statement has joins**; Eloquent always qualifies it.
+- Not provided: `with_trashed(bool)` (it takes no argument); `force_delete()` on every model (it exists only with
+  the trait); the `forceDeleting` / `forceDeleted` / `trashed` events; `withTrashedParents()` on through relations; a bulk
+  `restore()` on the builder, and `restoreOrCreate()`.
+
 ### Aggregates ###
 
 ```php
