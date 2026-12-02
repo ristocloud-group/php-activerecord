@@ -148,10 +148,16 @@ class SqliteAdapter extends Connection
      *
      * @param string $table Name of a table
      * @return array<string, Column> An array of {@link Column} objects, keyed by column name.
+     * @throws DatabaseException when the table is not found
      */
     public function columns($table)
     {
         $columns = parent::columns($table);
+
+        if (!$columns) {
+            throw new DatabaseException("Table not found: $table");
+        }
+
         $pk = array_filter($columns, fn(Column $c) => $c->pk);
         $origins = array_column($this->query("pragma index_list($table)")->fetchAll(), 'origin');
 
