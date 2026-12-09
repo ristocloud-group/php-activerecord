@@ -73,6 +73,12 @@ class SqliteAdapterTest extends AdapterTest
         $this->assert_false($columns['id']->auto_increment);
     }
 
+    public function test_columns_of_a_missing_table()
+    {
+        $this->expectException(ActiveRecord\DatabaseException::class);
+        $this->conn->columns('no_such_table');
+    }
+
     public function test_auto_increment_only_for_the_rowid_alias()
     {
         // GH #66: SQLite fills a pk only when it is the rowid alias; any other pk holds
