@@ -204,13 +204,21 @@ final class QueryState
      */
     private static function copy_groups(array $conditions): array
     {
-        foreach ($conditions as $i => $condition) {
-            if ('group' === $condition['type']) {
-                $condition['group'] = clone $condition['group'];
-                $conditions[$i] = $condition;
-            }
+        return array_map(self::copy_group(...), $conditions);
+    }
+
+    /**
+     * The condition $condition, with its group a copy of its own when it is one (see copy_groups()).
+     *
+     * @param Where $condition
+     * @return Where
+     */
+    private static function copy_group(array $condition): array
+    {
+        if ('group' === $condition['type']) {
+            $condition['group'] = clone $condition['group'];
         }
 
-        return $conditions;
+        return $condition;
     }
 }

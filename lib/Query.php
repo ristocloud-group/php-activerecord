@@ -3586,11 +3586,11 @@ class Query
      */
     private function array_wheres(string $method, array $conditions): array
     {
-        $wheres = [];
+        $parts = [];
 
         foreach ($conditions as $key => $condition) {
             if (is_string($key)) {
-                $wheres[] = $this->conditions()->hash($method, $key, $condition);
+                $parts[] = [$this->conditions()->hash($method, $key, $condition)];
                 continue;
             }
 
@@ -3610,9 +3610,9 @@ class Query
                 throw new ActiveRecordException(sprintf('A column name must be a string, not %s, in %s() on %s', get_debug_type($column), $method, $this->model_class));
             }
 
-            $wheres = [...$wheres, ...$this->wheres($method, $column, $condition[1] ?? null, $condition[2] ?? null, count($condition) - 1, boolean: 'AND', not: false)];
+            $parts[] = $this->wheres($method, $column, $condition[1] ?? null, $condition[2] ?? null, count($condition) - 1, boolean: 'AND', not: false);
         }
 
-        return $wheres;
+        return array_merge(...$parts);
     }
 }

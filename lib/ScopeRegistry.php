@@ -167,10 +167,13 @@ final class ScopeRegistry
             $added = $query->state()->wheres;
 
             // a scope that adds no condition leaves the query's own as they were
-            $state->wheres = [] === $added ? $earlier : [
-                ...(self::has_top_level_or($earlier) ? [self::group($earlier)] : $earlier),
-                self::group($added),
-            ];
+            if ([] === $added) {
+                $state->wheres = $earlier;
+            } else {
+                $wheres = self::has_top_level_or($earlier) ? [self::group($earlier)] : $earlier;
+                $wheres[] = self::group($added);
+                $state->wheres = $wheres;
+            }
         }
 
         return $query;

@@ -732,7 +732,7 @@ class Validations
     }
 
     /**
-     * @param array<string, mixed> $options
+     * @param array<int|string, mixed> $options
      */
     private function is_null_with_option(mixed $var, array &$options): bool
     {
@@ -740,7 +740,7 @@ class Validations
     }
 
     /**
-     * @param array<string, mixed> $options
+     * @param array<int|string, mixed> $options
      */
     private function is_blank_with_option(mixed $var, array &$options): bool
     {
