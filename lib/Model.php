@@ -1364,7 +1364,8 @@ class Model
      * so the other finder options stay ignored.
      *
      * Conditions that are no array are the one argument of a condition, as they always were: a
-     * string, an object that renders one, or a scalar, a falsy one rendering no WHERE; null is none.
+     * string, an object that renders one, or a scalar; null and '' render no WHERE, where the
+     * number 0 renders 1 = 0 and matches no row (#150).
      *
      * @param array<string, mixed> $options
      * @return Query<Model>
@@ -2394,7 +2395,8 @@ class Model
         // options are otherwise read through the model's aliases
         $options['mapped_names'] = [];
 
-        // as SQLBuilder, which renders no WHERE for a falsy one ('0' included)
+        // as SQLBuilder: a condition that renders no WHERE leaves the pk alone, and '0', which renders
+        // 1 = 0 since #150, is ANDed with the pk and matches no row
         if (null === $own || !$own->get_where()) {
             return $options;
         }

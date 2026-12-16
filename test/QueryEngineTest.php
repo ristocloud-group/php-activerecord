@@ -797,16 +797,29 @@ class QueryEngineTest extends DatabaseTest
         }
     }
 
-    // update_all() dropped falsy conditions ('0', '', 0, false, []) and wrote every row. The engine
-    // takes such a value as a condition that renders no WHERE: it writes every row too
-    public function test_update_all_with_falsy_conditions_writes_every_row(): void
+    // Only the values that render no WHERE ('', false, []) write every row. The zero is a condition, written
+    // 1 = 0, and writes none (#150): PHP read '0' as false and the write touched every row
+    public function test_update_all_with_a_condition_that_renders_no_where_writes_every_row(): void
     {
-        foreach (['0', '', 0, false, []] as $i => $conditions) {
+        foreach (['', false, []] as $i => $conditions) {
             $parent = 10 + $i;
 
             $this->assert_same(4, Author::update_all(['set' => ['parent_author_id' => $parent], 'conditions' => $conditions]));
             $this->assert_sql_doesnt_has('WHERE', Author::table()->last_sql);
             $this->assert_same(4, (int) Author::count(['conditions' => ['parent_author_id' => $parent]]));
+        }
+    }
+
+    public function test_update_all_and_delete_all_with_a_zero_condition_write_no_row(): void
+    {
+        foreach (['0', 0] as $conditions) {
+            $this->assert_same(0, Author::update_all(['set' => ['name' => 'Zero'], 'conditions' => $conditions]));
+            $this->assert_sql_has('1 = 0', Author::table()->last_sql);
+            $this->assert_same(0, (int) Author::count(['conditions' => ['name = ?', 'Zero']]));
+
+            $this->assert_same(0, Author::delete_all(['conditions' => $conditions]));
+            $this->assert_sql_has('1 = 0', Author::table()->last_sql);
+            $this->assert_same(4, (int) Author::count());
         }
     }
 

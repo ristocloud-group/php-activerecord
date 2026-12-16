@@ -138,11 +138,11 @@
             "values": []
         },
         {
-            "sql": "DELETE FROM `authors`",
+            "sql": "DELETE FROM `authors` WHERE 1 = 0",
             "values": []
         },
         {
-            "sql": "DELETE FROM `authors`",
+            "sql": "DELETE FROM `authors` WHERE 1 = 0",
             "values": []
         },
         {
@@ -667,11 +667,11 @@
             "values": []
         },
         {
-            "sql": "UPDATE `authors` SET name = 'Z'",
+            "sql": "UPDATE `authors` SET name = 'Z' WHERE 1 = 0",
             "values": []
         },
         {
-            "sql": "UPDATE `authors` SET name = 'Z'",
+            "sql": "UPDATE `authors` SET name = 'Z' WHERE 1 = 0",
             "values": []
         },
         {

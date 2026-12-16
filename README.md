@@ -309,6 +309,12 @@ runs: a positional list (write `['conditions' => ['name = ?', 'Tito']]`), a hash
 (`Unknown key(s): …`), an int, float or bool, and, for `update_all()`, a key beside `set` that is not an option, such as a
 column name, or an argument without `set`.
 
+**A zero condition matches no row.** The `conditions` option reads the number `0` — `0`, `0.0` or the string
+`'0'` — as the SQL condition `1 = 0`, which no row meets on any adapter (a bare `WHERE 0` is a type error on
+Postgres): `find` / `all` / `first` / `last`, `count`, `exists`, `update_all` and `delete_all` then act on no
+row. `null`, `''`, `false` and `[]` are still no condition, and act on every row. This is a breaking change
+(#150): PHP reads `'0'` as false, so the condition used to be left out and the statement acted on every row.
+
 **A statement terminator in the `conditions` SQL throws.** The SQL of the `conditions` option, a string
 (`'author_id > 1'`) or the first element of a positional list (`['author_id > ?', 1]`), must not hold a `;` outside its
 string literals and comments: `find` / `all` / `first` / `last`, `count`, `exists`, `update_all` and `delete_all` throw

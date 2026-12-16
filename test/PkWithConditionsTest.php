@@ -207,17 +207,17 @@ class PkWithConditionsTest extends DatabaseTest
     {
         $this->assert_equals(2, Author::find(2, ['conditions' => ''])->id);
         $this->assert_equals(2, Author::find(2, ['conditions' => []])->id);
-        $this->assert_equals(2, Author::find(2, ['conditions' => '0'])->id);
         $this->assert_same(1, (int) Author::count(2, ['conditions' => '']));
     }
 
-    public function test_a_zero_string_condition_renders_no_where_and_leaves_the_pk()
+    public function test_a_zero_string_condition_matches_no_row_even_with_a_pk()
     {
-        // SQLBuilder renders no WHERE for a falsy '0' fragment (#150): the pk alone, as before
-        $this->assert_equals(1, Author::find(1, ['conditions' => '0'])->id);
-        $this->assert_equals(1, Author::find(1, ['conditions' => ['0']])->id);
-        $this->assert_same(1, (int) Author::count(1, ['conditions' => '0']));
-        $this->assert_true(Author::exists(1, ['conditions' => '0']));
+        // SQLBuilder writes the legacy '0' as 1 = 0 (#150): the pk is ANDed with it, and no row matches
+        $this->assert_not_found("Couldn't find Author with ID=1", fn() => Author::find(1, ['conditions' => '0']));
+        $this->assert_not_found("Couldn't find Author with ID=1", fn() => Author::find(1, ['conditions' => ['0']]));
+        $this->assert_not_found("Couldn't find Author with ID=1", fn() => Author::find(1, ['conditions' => 0]));
+        $this->assert_same(0, (int) Author::count(1, ['conditions' => '0']));
+        $this->assert_false(Author::exists(1, ['conditions' => '0']));
     }
 
     public function test_an_empty_pk_with_conditions_finds_nothing()

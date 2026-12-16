@@ -552,14 +552,37 @@ class QueryWhereTest extends DatabaseTest
         $this->assert_same([1, 2, 3, 4], $this->values(Author::where_raw('1 = 1')->get()));
     }
 
-    // The legacy path is not the builder's, and stays as it was so that its SQL stays byte-identical: it leaves out
-    // the WHERE of 'conditions' => '0' for the same reason, and every row is found. A known bug of the legacy
-    // 'conditions' (the controller raises it as a candidate issue); the builder does not share it.
-    public function test_the_legacy_condition_of_zero_is_still_left_out(): void
+    // The legacy 'conditions' reads a zero as a condition that matches no row (#150): PHP reads '0' as false, so
+    // truthiness used to leave it out and every row was found. It is written 1 = 0, which Postgres takes too.
+    public function test_the_legacy_condition_of_zero_matches_no_row(): void
     {
-        $this->assert_same($this->sql('SELECT * FROM `authors`'), Author::table()->options_to_sql(['conditions' => '0'])->to_s());
-        $this->assert_same([1, 2, 3, 4], $this->values(Author::find('all', ['conditions' => '0'])));
-        $this->assert_same(4, Author::count(['conditions' => '0']));
+        $this->assert_same($this->authors_where('1 = 0'), Author::table()->options_to_sql(['conditions' => '0'])->to_s());
+        $this->assert_same($this->authors_where('1 = 0'), Author::table()->options_to_sql(['conditions' => 0])->to_s());
+        $this->assert_same([], $this->values(Author::find('all', ['conditions' => '0'])));
+        $this->assert_same([], $this->values(Author::find('all', ['conditions' => 0])));
+        $this->assert_same(0, Author::count(['conditions' => '0']));
+        $this->assert_false(Author::exists(['conditions' => '0']));
+    }
+
+    // null and '' are no condition, and still find every row: only the zero, which is a condition in SQL, changed
+    public function test_the_legacy_conditions_that_are_no_condition_still_find_every_row(): void
+    {
+        $this->assert_same([1, 2, 3, 4], $this->values(Author::find('all', ['conditions' => ''])));
+        $this->assert_same([1, 2, 3, 4], $this->values(Author::find('all', ['conditions' => null])));
+        $this->assert_same(4, Author::count(['conditions' => '']));
+    }
+
+    // 1 = 0 holds no placeholder, so a value written beside a zero condition binds nothing: it used to send the value
+    // with no marker to bind it, which SQLite and MySQL refuse (#150)
+    public function test_a_zero_condition_binds_no_value(): void
+    {
+        $options = Author::table()->options_to_sql(['conditions' => ['0', 5]]);
+
+        $this->assert_same($this->authors_where('1 = 0'), $options->to_s());
+        $this->assert_same([], $options->select_bind_values());
+        $this->assert_same([], $this->values(Author::find('all', ['conditions' => ['0', 5]])));
+        $this->assert_same(0, Author::count(['conditions' => ['0', 5]]));
+        $this->assert_false(Author::exists(['conditions' => ['0', 5]]));
     }
 
     // SQL written by hand that holds -- or # is followed by a newline in the statement, by every method that sends it

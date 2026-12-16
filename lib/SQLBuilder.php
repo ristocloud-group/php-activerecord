@@ -865,16 +865,32 @@ class SQLBuilder
                 if (is_array($value)) {
                     $e = new Expressions($this->connection, $args[0]);
                     $e->bind_values($values);
-                    $this->where = $e->to_s();
-                    $this->where_values = array_flatten($e->values());
+                    $where = $e->to_s();
+                    $this->where = self::condition_sql($where);
+                    // 1 = 0 holds no placeholder, so a zero condition binds none of the values beside it
+                    $this->where_values = $this->where === $where ? array_flatten($e->values()) : [];
                     return;
                 }
             }
 
             // no nested array so nothing special to do
-            $this->where = $args[0];
-            $this->where_values = &$values;
+            $where = $args[0];
+            $this->where = self::condition_sql($where);
+            // 1 = 0 holds no placeholder, so a zero condition binds none of the values beside it
+            $this->where_values = $this->where === $where ? $values : [];
         }
+    }
+
+    /**
+     * The SQL of a condition as the legacy where() takes it, with the one value PHP reads as false though SQL
+     * reads a condition: the number zero, as 0, 0.0 and '0'. Written as 1 = 0 it matches no row on every adapter
+     * (a bare 0 is a type error on Postgres), where truthiness would leave it out and the statement would act on
+     * every row (#150). null, '' and [] are no condition, as they always were. 1 = 0 holds no placeholder, so the
+     * values written beside a zero condition bind none of them.
+     */
+    private static function condition_sql(mixed $condition): mixed
+    {
+        return 0 === $condition || 0.0 === $condition || '0' === $condition ? '1 = 0' : $condition;
     }
 
     private function build_delete(): string

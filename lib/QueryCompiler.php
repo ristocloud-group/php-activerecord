@@ -1466,7 +1466,9 @@ final class QueryCompiler
      * The WHERE of the 'conditions' of legacy options, if they have any: a string; a list, a
      * condition and its values as SQLBuilder::where() takes them; or a hash, whose names are read
      * through the model's aliases (#144), unless the options give the names to map as
-     * 'mapped_names' (an empty list maps no alias), and are then named as the columns (#92).
+     * 'mapped_names' (an empty list maps no alias), and are then named as the columns (#92). A null is no
+     * condition, and any other scalar is the one condition of where() (the integer 0 reads as 1 = 0, see
+     * SQLBuilder::condition_sql(), #150).
      *
      * The SQL of a string or a list is refused, before any statement, when it holds a statement terminator or leaves a
      * block comment open (see refuse_terminated_conditions()), for every legacy entry that reads conditions here: the finders, count(), exists(),
@@ -1483,9 +1485,16 @@ final class QueryCompiler
         }
 
         if (!is_hash($options['conditions'])) {
-            if (is_string($options['conditions'])) {
-                $options['conditions'] = [$options['conditions']];
+            $conditions = $options['conditions'];
+
+            // null is no condition, as an absent key is
+            if (null === $conditions) {
+                return;
             }
+
+            // a string, or any other scalar, is the one argument of a condition (the integer 0 reads as
+            // 1 = 0, see SQLBuilder::condition_sql()); a list is already the arguments of where()
+            $options['conditions'] = is_array($conditions) ? $conditions : [$conditions];
 
             $this->refuse_terminated_conditions($options);
             call_user_func_array([$sql,'where'], $options['conditions']);

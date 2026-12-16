@@ -256,7 +256,8 @@ class GoldenSqlTest extends DatabaseTest
             'upsert' => [fn() => Author::upsert([['author_id' => 1, 'name' => 'Up'], ['author_id' => 9, 'name' => 'New']], 'author_id', ['name']), null],
 
             // Added by the final review, each verified to send the same SQL and binds on master (8c8e882) on the four
-            // adapters before it was recorded. Falsy conditions of the bulk writes: no WHERE, every row
+            // adapters before it was recorded. Conditions that render no WHERE ('' and false and [] and null) write
+            // every row; the zero is a condition, 1 = 0, and writes none (#150)
             'delete_all_falsy_conditions' => [function (): void {
                 foreach (['', '0', 0, false, [], null] as $conditions) {
                     Author::delete_all(['conditions' => $conditions]);
