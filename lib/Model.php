@@ -2367,7 +2367,9 @@ class Model
     /**
      * $options with the primary-key conditions $pk ANDed in front of their own conditions,
      * "<pk> AND (<conditions>)", the latter parenthesized so that an OR of theirs cannot
-     * widen the pk (#149). Both are rendered as options_to_sql() renders them (a hash's
+     * widen the pk (#149). A line comment that the conditions end in is ended with a newline
+     * before that parenthesis, which it would otherwise swallow (#205). Both are rendered as
+     * options_to_sql() renders them (a hash's
      * names mapped to columns, by $mapped_names in the own conditions and by no alias in the
      * pk; keys qualified with the table when joining; list values expanded) and passed on as
      * positional conditions. Without own conditions, or with ones rendering no WHERE, $pk become
@@ -2393,15 +2395,22 @@ class Model
         // the pk names its column, even where an alias is named like it: the conditions of the
         // options are otherwise read through the model's aliases
         $options['mapped_names'] = [];
+        $own_where = $own?->get_where();
 
         // as SQLBuilder, which renders no WHERE for a falsy one ('0' included)
-        if (null === $own || !$own->get_where()) {
+        if (!$own_where) {
             return $options;
+        }
+
+        // a line comment still open at the end of the conditions is ended before the parenthesis that closes them
+        // (#205); as the connection reads its comments: a # comment is one on MySQL and MariaDB only
+        if (RawSqlWriter::leaves_line_comment_open($own_where, $table->connection())) {
+            $own_where .= "\n";
         }
 
         $key = $table->options_to_sql(['conditions' => $pk, 'mapped_names' => []] + $scope);
         $options['conditions'] = [
-            $key->get_where() . ' AND (' . $own->get_where() . ')',
+            $key->get_where() . ' AND (' . $own_where . ')',
             ...$key->get_where_values(),
             ...$own->get_where_values(),
         ];

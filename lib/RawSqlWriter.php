@@ -130,6 +130,43 @@ final class RawSqlWriter
     }
 
     /**
+     * Whether SQL written by hand ends inside a line comment for $connection: a comment from -- to the end of the
+     * line (from # too on MySQL and MariaDB, and -- only where a space or a control character follows the dashes, as
+     * those databases read it), outside its strings, its quoted identifiers and its block comments, that the end of
+     * the SQL reaches before any newline ends it. Read as the database of the connection reads them, in the pass of
+     * holds_statement_terminator(). The legacy 'conditions' of a find by pk are followed by a parenthesis that closes
+     * them (Model::and_pk_conditions()); a line comment still open there would swallow it, so the caller ends the
+     * comment with a newline before it (#205). SQL that ends in a newline, or holds -- or # only where they open no
+     * comment (in a string, an identifier or a comment), is not changed.
+     *
+     * @internal Serves Model::and_pk_conditions(); not a supported API.
+     * @throws ActiveRecordException for SQL that the pattern cannot read
+     */
+    public static function leaves_line_comment_open(string $sql, Connection $connection): bool
+    {
+        // most SQL holds no -- or # at all
+        if (!str_contains($sql, '--') && !str_contains($sql, '#')) {
+            return false;
+        }
+
+        foreach (self::readings($connection) as $reading) {
+            if (false === preg_match_all($reading, $sql, $matches, PREG_OFFSET_CAPTURE)) {
+                throw new ActiveRecordException(sprintf("The SQL '%s' could not be read for an open line comment: %s", $sql, preg_last_error_msg()));
+            }
+
+            foreach ($matches[0] as [$token, $offset]) {
+                $comment = str_starts_with($token, '--') || (str_starts_with($token, '#') && self::MYSQL_TERMINATOR === $reading);
+                // the reading of a line comment stops before the newline that ends it: only one the SQL ends in is open
+                if ($comment && $offset + strlen($token) === strlen($sql)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Whether a reading of $sql by $connection (see holds_statement_terminator()) reads $token, the ; or the /* of an
      * open block comment, outside the strings, the quoted identifiers and the comments: each match of a reading is one of
      * those, the opener of an executable comment, or a token.

@@ -103,6 +103,20 @@ class MysqlQueryBuilderTest extends DatabaseTest
         $this->assert_same(['2'], array_map(fn(Author $author): string => (string) $author->{'a;b'}, Author::select_raw('author_id AS `a;b`')->order_by('author_id')->limit(1)->get()));
     }
 
+    // A # opens a line comment on MySQL and MariaDB, as it does in the builder's raw SQL: the conditions of a find by
+    // pk end it with a newline before the parenthesis that closes them, which it would otherwise swallow (#205)
+    public function test_pk_conditions_ending_in_a_hash_comment_keep_the_parenthesis(): void
+    {
+        $conditions = "name = 'Tito' # note";
+
+        $this->assert_equals(1, Author::find(1, ['conditions' => $conditions])->id);
+        $this->assert_sql_has("# note\n)", Author::table()->last_sql);
+        $this->assert_same(0, (int) Author::count(2, ['conditions' => $conditions]));
+        $this->assert_same(1, (int) Author::count(1, ['conditions' => $conditions]));
+        $this->assert_true(Author::exists(1, ['conditions' => $conditions]));
+        $this->assert_false(Author::exists(2, ['conditions' => $conditions]));
+    }
+
     // MySQL and MariaDB read a statement terminator as they read SQL (QueryCompiler::refuse_statement_terminator()), in
     // the default sql_mode: strings in single and double quotes with backslash escapes, identifiers in backticks, a #
     // comment, a -- comment only where a space or a control character follows the dashes, and no dollar quote ($ is a

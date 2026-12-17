@@ -125,6 +125,31 @@ class PkWithConditionsTest extends DatabaseTest
         $this->assert_equals(1, Author::find(1, ['conditions' => "name = 'Bill Clinton' OR name = 'Tito'"])->id);
     }
 
+    public function test_conditions_ending_in_a_line_comment_are_ended_before_the_parenthesis()
+    {
+        // the comment swallowed the parenthesis that closes the conditions, so the statement failed (#205)
+        $this->assert_equals(1, Author::find(1, ['conditions' => "name = 'Tito' -- note"])->id);
+        $this->assert_sql_has("-- note\n)", Author::table()->last_sql);
+        $this->assert_not_found("Couldn't find Author with ID=2", fn() => Author::find(2, ['conditions' => "name = 'Tito' -- note"]));
+
+        $this->assert_same(
+            [1, 3],
+            array_map(fn(Author $author): int => $author->id, Author::find('all', [1, 3], ['conditions' => "name = 'Tito' OR name = 'Bill Clinton' -- note"])),
+        );
+        $this->assert_same(1, (int) Author::count(1, ['conditions' => "name = 'Tito' -- note"]));
+        $this->assert_true(Author::exists(1, ['conditions' => "name = 'Tito' -- note"]));
+        $this->assert_false(Author::exists(2, ['conditions' => "name = 'Tito' -- note"]));
+
+        // a newline already ends the comment, and -- or # in a string opens none: the SQL is as it was
+        $this->assert_equals(1, Author::find(1, ['conditions' => "name = 'Tito' -- note\n"])->id);
+        $this->assert_sql_has("-- note\n)", Author::table()->last_sql);
+        $this->assert_sql_doesnt_has("-- note\n\n)", Author::table()->last_sql);
+        $this->assert_not_found("Couldn't find Author with ID=1", fn() => Author::find(1, ['conditions' => "name = 'a--b'"]));
+        $this->assert_sql_has("(name = 'a--b')", Author::table()->last_sql);
+        $this->assert_not_found("Couldn't find Author with ID=1", fn() => Author::find(1, ['conditions' => "name = 'a#b'"]));
+        $this->assert_sql_has("(name = 'a#b')", Author::table()->last_sql);
+    }
+
     public function test_a_positional_condition_with_or_stays_scoped_to_the_pk()
     {
         $this->assert_not_found(
